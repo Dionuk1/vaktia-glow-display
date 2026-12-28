@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { z } from "zod";
 import seed from "./bik-official-seed.json";
 
@@ -181,6 +182,11 @@ export function subscribeBikSnapshot(listener: () => void): () => void {
     window.removeEventListener(SYNC_EVENT, listener);
     window.removeEventListener("storage", listener);
   };
+}
+
+/** React subscription shared by every screen; updates arrive after every verified sync. */
+export function useBikSnapshot(): BikSnapshot {
+  return useSyncExternalStore(subscribeBikSnapshot, getBikSnapshot, getBikSnapshot);
 }
 
 async function fetchBik<T>(path: string, schema: z.ZodType<T>) {

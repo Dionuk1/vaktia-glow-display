@@ -20,7 +20,6 @@ import {
   getTimesForLocation,
   CARD_KEYS,
   CARD_LABELS,
-  CITY_OFFSETS,
   CITY_LABELS,
   ALBANIA_CITIES,
   ALBANIA_CITY_LABELS,
@@ -29,23 +28,27 @@ import {
   getCouncilGenitive,
   getRegionLabel,
   resolveLocationFromCoords,
-  fetchLatestFromBIK,
-  fetchLiveTodayFromBislame,
-  getRemoteMeta,
   KOSOVO_FRIDAY,
   type CityKey,
   type AlbaniaCityKey,
   type AnyCityKey,
   type RegionKey,
   type DayTimes,
-  type RemoteMeta,
 } from "@/lib/prayer-data";
-
-type Offsets = Record<keyof DayTimes, number>;
-
-const ZERO_OFFSETS: Offsets = {
-  imsaku: 0, sabahu: 0, lindja: 0, dreka: 0, ikindia: 0, akshami: 0, jacia: 0,
-};
+import {
+  BIK_SYNC_INTERVAL_MS,
+  BIK_TIMEZONE,
+  bikDateTimeToDate,
+  getBikDateKey,
+  getBikDateParts,
+  getBikDayForDate,
+  getBikSnapshot,
+  getBikNextPrayer,
+  syncBikTakvimi,
+  useBikSnapshot,
+  type BikNextPrayer,
+  type BikSnapshot,
+} from "@/lib/bik-api";
 
 const PRAYER_ICONS: Record<keyof DayTimes, typeof Sun> = {
   imsaku: Moon,
@@ -70,7 +73,6 @@ type ActiveLocation = {
   region: RegionKey;
   city: CityKey;
   alCity: AlbaniaCityKey;
-  globalOffset?: number;
 };
 
 function loadActiveLocation(): Partial<ActiveLocation> | null {
@@ -92,46 +94,23 @@ function saveActiveLocation(loc: ActiveLocation) {
   } catch {}
 }
 
-const STORAGE_KEY = "vaktia-offsets-v1";
-const GLOBAL_OFFSET_KEY = "vaktia-global-offset-v1";
-
-function loadOffsets(): Offsets {
-  if (typeof window === "undefined") return ZERO_OFFSETS;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return ZERO_OFFSETS;
-    return { ...ZERO_OFFSETS, ...JSON.parse(raw) };
-  } catch {
-    return ZERO_OFFSETS;
-  }
-}
-
 function toMin(t: string) {
   const [h, m] = t.split(":").map(Number);
   return h * 60 + m;
 }
-function fmtMin(n: number) {
-  const h = Math.floor(n / 60) % 24;
-  const m = ((n % 60) + 60) % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-
-function applyOffsets(times: DayTimes, offsets: Offsets): DayTimes {
-  const out = {} as DayTimes;
-  (Object.keys(times) as (keyof DayTimes)[]).forEach((k) => {
-    out[k] = fmtMin(toMin(times[k]) + offsets[k]);
-  });
-  return out;
-}
-
 function formatClock(d: Date) {
-  return [d.getHours(), d.getMinutes(), d.getSeconds()]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":");
+  return new Intl.DateTimeFormat("sq-AL", {
+    timeZone: BIK_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(d);
 }
 
 function formatGregorian(d: Date) {
   return d.toLocaleDateString("sq-AL", {
+    timeZone: BIK_TIMEZONE,
     weekday: "long",
     day: "numeric",
     month: "long",
@@ -142,6 +121,7 @@ function formatGregorian(d: Date) {
 function formatHijri(d: Date): string {
   try {
     return new Intl.DateTimeFormat("ar-SA-u-ca-islamic-umalqura", {
+      timeZone: BIK_TIMEZONE,
       day: "numeric",
       month: "long",
       year: "numeric",
@@ -149,6 +129,21 @@ function formatHijri(d: Date): string {
   } catch {
     return "";
   }
+}
+
+function bikPrayerKey(prayer: string): keyof DayTimes | null {
+  const value = prayer.toLocaleLowerCase("sq").trim();
+  const aliases: Record<string, keyof DayTimes> = {
+    imsaku: "imsaku",
+    sabahu: "sabahu",
+    lindja: "lindja",
+    "lindja e diellit": "lindja",
+    dreka: "dreka",
+    ikindia: "ikindia",
+    akshami: "akshami",
+    jacia: "jacia",
+  };
+  return aliases[value] ?? null;
 }
 
 function formatCountdown(secs: number): string {
@@ -160,24 +155,23 @@ function formatCountdown(secs: number): string {
 }
 
 export default function PrayerDashboard() {
+  const snapshot = useBikSnapshot();
   const [mounted, setMounted] = useState(false);
   const [now, setNow] = useState(() => new Date());
-  const [offsets, setOffsets] = useState<Offsets>(ZERO_OFFSETS);
-  const [globalOffset, setGlobalOffset] = useState<number>(0);
   const [region, setRegion] = useState<RegionKey>("Kosove");
   const [city, setCity] = useState<CityKey>("Prishtina");
   const [alCity, setAlCity] = useState<AlbaniaCityKey>("Shkoder");
   const [showSettings, setShowSettings] = useState(false);
-  const [dataVersion, setDataVersion] = useState(0);
-  const [remoteMeta, setRemoteMeta] = useState<RemoteMeta | null>(null);
+  const [bikNext, setBikNext] = useState<BikNextPrayer | null>(null);
   const [detecting, setDetecting] = useState(false);
 
   const activeCity: AnyCityKey = region === "Shqiperi" ? alCity : city;
+  const bikDateKey = getBikDateKey(now);
+  const bikParts = getBikDateParts(now);
+  const nowMin = bikParts.hour * 60 + bikParts.minute + bikParts.second / 60;
 
   useEffect(() => {
     setMounted(true);
-    setOffsets(loadOffsets());
-    setRemoteMeta(getRemoteMeta());
     try {
       const saved = loadActiveLocation();
       const r = (saved?.region ??
@@ -185,139 +179,162 @@ export default function PrayerDashboard() {
         localStorage.getItem(LEGACY_REGION_KEY)) as RegionKey | null;
       if (r === "Kosove" || r === "Shqiperi") setRegion(r);
       const c = (saved?.city ?? localStorage.getItem(CITY_KEY)) as CityKey | null;
-      if (c && c in CITY_OFFSETS) setCity(c);
+      if (c && c in CITY_LABELS) setCity(c);
       const ac = (saved?.alCity ?? localStorage.getItem(AL_CITY_KEY)) as AlbaniaCityKey | null;
       if (ac && (ALBANIA_CITIES as readonly string[]).includes(ac)) setAlCity(ac);
-      const g = saved?.globalOffset ?? localStorage.getItem(GLOBAL_OFFSET_KEY);
-      if (g !== null && g !== undefined) setGlobalOffset(Number(g) || 0);
     } catch {}
     setNow(new Date());
     const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
-    // Live sync with bislame.net/namazet/ — refresh on mount + every hour
-    const syncLive = () => {
-      fetchLiveTodayFromBislame()
-        .then(() => setDataVersion((v) => v + 1))
-        .catch(() => {});
+  // The first successful sync downloads and validates the complete official snapshot.
+  // Later checks are cheap version requests; failed refreshes leave the cache untouched.
+  useEffect(() => {
+    let active = true;
+    const sync = () => {
+      syncBikTakvimi().catch(() => {
+        // The UI continues to use the bundled/last verified snapshot.
+      });
     };
-    syncLive();
-    const liveId = setInterval(syncLive, 60 * 60 * 1000);
+    sync();
+    const id = setInterval(sync, BIK_SYNC_INTERVAL_MS);
     return () => {
+      active = false;
       clearInterval(id);
-      clearInterval(liveId);
     };
   }, []);
 
-  const effectiveOffsets = useMemo<Offsets>(() => {
-    const out = {} as Offsets;
-    (Object.keys(offsets) as (keyof Offsets)[]).forEach((k) => {
-      out[k] = offsets[k] + globalOffset;
-    });
-    return out;
-  }, [offsets, globalOffset]);
+  // Kosovo's next prayer comes from BIK, not from locally calculated times.
+  useEffect(() => {
+    if (region !== "Kosove") {
+      setBikNext(null);
+      return;
+    }
+    let cancelled = false;
+    const load = async (force: boolean) => {
+      try {
+        const value = await getBikNextPrayer(force);
+        if (!cancelled) setBikNext(value);
+      } catch {
+        const cached = getBikSnapshot().next;
+        if (!cancelled) {
+          setBikNext(cached && Date.parse(cached.starts_at) > Date.now() ? cached : null);
+        }
+      }
+    };
+    void load(true);
+    const id = setInterval(() => {
+      const cached = getBikSnapshot().next;
+      if (!cached || Date.parse(cached.starts_at) <= Date.now()) void load(true);
+    }, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [region, snapshot.meta.data_version]);
 
-  const times = useMemo(() => {
-    const base = getTimesForLocation(now, region, activeCity);
-    return region === "Shqiperi" ? base : applyOffsets(base, effectiveOffsets);
-  }, [now.getDate(), now.getMonth(), now.getFullYear(), effectiveOffsets, region, activeCity, dataVersion]);
+  const times = useMemo(
+    () => getTimesForLocation(now, region, activeCity),
+    [bikDateKey, region, activeCity, snapshot],
+  );
 
-  const nowMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
-
-  // Active prayer: most recent prayer started within last 20 minutes
   const activePrayer = useMemo(() => {
-    let active: { key: typeof CARD_KEYS[number]; startedMin: number } | null = null;
+    let active: { key: (typeof CARD_KEYS)[number]; startedMin: number } | null = null;
     for (const k of CARD_KEYS) {
       const t = toMin(times[k]);
-      if (nowMin >= t && nowMin - t <= 20) {
-        active = { key: k, startedMin: t };
-      }
+      if (nowMin >= t && nowMin - t <= 20) active = { key: k, startedMin: t };
     }
     return active;
   }, [times, nowMin]);
 
   const next = useMemo(() => {
-    for (const k of CARD_KEYS) {
-      const t = toMin(times[k]);
-      if (t > nowMin) return { key: k, minutes: t };
+    if (region === "Kosove") {
+      if (!bikNext) return null;
+      const key = bikPrayerKey(bikNext.prayer);
+      if (!key) return null;
+      const parsed = Date.parse(bikNext.starts_at);
+      const at = Number.isFinite(parsed)
+        ? new Date(parsed)
+        : bikDateTimeToDate(bikNext.date, bikNext.time);
+      return { key, time: bikNext.time, at };
     }
-    const tomorrow = new Date(now);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const baseT = getTimesForLocation(tomorrow, region, activeCity);
-    const tTimes = region === "Shqiperi" ? baseT : applyOffsets(baseT, effectiveOffsets);
-    return { key: CARD_KEYS[0], minutes: toMin(tTimes[CARD_KEYS[0]]) + 24 * 60 };
-  }, [times, nowMin, effectiveOffsets, now, region, activeCity, dataVersion]);
 
-  const remainingSecs = (next.minutes - nowMin) * 60;
-  const isFriday = now.getDay() === 5;
-  const nearingAdhan = remainingSecs > 0 && remainingSecs <= 240 && !activePrayer;
+    for (const key of CARD_KEYS) {
+      const at = bikDateTimeToDate(bikDateKey, times[key]);
+      if (at > now) return { key, time: times[key], at };
+    }
+    const tomorrow = new Date(now.getTime() + 86_400_000);
+    const tomorrowKey = getBikDateKey(tomorrow);
+    const tomorrowTimes = getTimesForLocation(tomorrow, region, activeCity);
+    const key = CARD_KEYS[0];
+    return {
+      key,
+      time: tomorrowTimes[key],
+      at: bikDateTimeToDate(tomorrowKey, tomorrowTimes[key]),
+    };
+  }, [region, bikNext, times, bikDateKey, now, activeCity]);
 
-  // 4-minute proximity popup
+  const remainingSecs = next ? (next.at.getTime() - now.getTime()) / 1000 : 0;
+  const isFriday = bikParts.weekday === "Fri";
+  const nearingAdhan = next !== null && remainingSecs > 0 && remainingSecs <= 240 && !activePrayer;
+
   const [alertDismissedFor, setAlertDismissedFor] = useState<string | null>(null);
-  useEffect(() => {
-    // Reset dismissal when the "next" prayer changes
-    setAlertDismissedFor(null);
-  }, [next.key]);
-  const showAlertPopup = nearingAdhan && alertDismissedFor !== next.key;
+  useEffect(() => setAlertDismissedFor(null), [next?.key]);
+  const showAlertPopup = next !== null && nearingAdhan && alertDismissedFor !== next.key;
 
   useEffect(() => {
+    if (!next) return;
     setNextPrayer({
       name: CARD_LABELS[next.key],
-      time: times[next.key],
+      time: next.time,
       minsLeft: Math.max(0, Math.ceil(remainingSecs / 60)),
     });
-  }, [next.key, times, remainingSecs]);
+  }, [next?.key, next?.time, remainingSecs]);
 
-  const persist = (next: Partial<ActiveLocation>) => {
-    saveActiveLocation({ region, city, alCity, globalOffset, ...next });
+  const persist = (patch: Partial<ActiveLocation>) => {
+    saveActiveLocation({ region, city, alCity, ...patch });
+  };
+  const changeRegion = (value: RegionKey) => {
+    setRegion(value);
+    persist({ region: value });
+  };
+  const changeCity = (value: CityKey) => {
+    setCity(value);
+    persist({ city: value });
+  };
+  const changeAlCity = (value: AlbaniaCityKey) => {
+    setAlCity(value);
+    persist({ alCity: value });
   };
 
-  const changeRegion = (r: RegionKey) => {
-    setRegion(r);
-    persist({ region: r });
-  };
-
-  const changeCity = (c: CityKey) => {
-    setCity(c);
-    persist({ city: c });
-  };
-
-  const changeAlCity = (c: AlbaniaCityKey) => {
-    setAlCity(c);
-    persist({ alCity: c });
-  };
-
-  // Sinkronizim manual: rimerr oraret zyrtare BIK/KMSH sipas këshillit aktiv
   const syncNow = async () => {
     if (region === "Kosove") {
-      await fetchLiveTodayFromBislame().catch(() => {});
+      await syncBikTakvimi({ force: true });
       try {
-        const meta = await fetchLatestFromBIK();
-        setRemoteMeta(meta);
-      } catch {}
+        const value = await getBikNextPrayer(true);
+        setBikNext(value);
+      } catch {
+        // A valid annual snapshot remains useful even if /next is temporarily unavailable.
+      }
     }
-    setDataVersion((v) => v + 1);
     setNow(new Date());
   };
 
-  // Zbulim automatik i vendndodhjes -> këshilli zyrtar më i afërt
   const autoDetect = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) return;
     setDetecting(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const { region: r, city: c } = resolveLocationFromCoords(
-          pos.coords.latitude,
-          pos.coords.longitude,
-        );
-        setRegion(r);
-        if (r === "Shqiperi") {
-          setAlCity(c as AlbaniaCityKey);
-          saveActiveLocation({ region: r, city, alCity: c as AlbaniaCityKey, globalOffset });
+        const resolved = resolveLocationFromCoords(pos.coords.latitude, pos.coords.longitude);
+        setRegion(resolved.region);
+        if (resolved.region === "Shqiperi") {
+          setAlCity(resolved.city as AlbaniaCityKey);
+          saveActiveLocation({ region: resolved.region, city, alCity: resolved.city as AlbaniaCityKey });
         } else {
-          setCity(c as CityKey);
-          saveActiveLocation({ region: r, city: c as CityKey, alCity, globalOffset });
+          setCity(resolved.city as CityKey);
+          saveActiveLocation({ region: resolved.region, city: resolved.city as CityKey, alCity });
         }
-        setDataVersion((v) => v + 1);
         setDetecting(false);
       },
       () => setDetecting(false),
@@ -326,40 +343,29 @@ export default function PrayerDashboard() {
   };
 
   const daylightMins = Math.max(0, toMin(times.akshami) - toMin(times.lindja));
-
   const prevPrayerMin = useMemo(() => {
-    let prev: number | null = null;
+    let previous: number | null = null;
     for (const k of CARD_KEYS) {
       const t = toMin(times[k]);
-      if (t <= nowMin) prev = t;
+      if (t <= nowMin) previous = t;
     }
-    return prev ?? toMin(times.jacia) - 24 * 60;
+    return previous ?? toMin(times.jacia) - 24 * 60;
   }, [times, nowMin]);
-
+  const nextMinutes = next ? nowMin + remainingSecs / 60 : nowMin;
   const progressPct = Math.min(
     100,
-    Math.max(0, ((nowMin - prevPrayerMin) / Math.max(1, next.minutes - prevPrayerMin)) * 100),
+    Math.max(0, ((nowMin - prevPrayerMin) / Math.max(1, nextMinutes - prevPrayerMin)) * 100),
   );
+  const todayBikDay = region === "Kosove" ? getBikDayForDate(now) : null;
 
-  const updateGlobalOffset = (n: number) => {
-    setGlobalOffset(n);
-    try { localStorage.setItem(GLOBAL_OFFSET_KEY, String(n)); } catch {}
-    persist({ globalOffset: n });
-  };
-
-
-  if (!mounted) {
-    // Avoid SSR/locale hydration mismatch — render blank shell
-    return <div className="h-screen w-screen bg-background" />;
-  }
-
+  if (!mounted) return <div className="h-screen w-screen bg-background" />;
 
   return (
     <div className="relative w-full min-h-screen bg-background bg-radial-glow text-foreground">
-      {showAlertPopup && (
+      {next && showAlertPopup && (
         <ProximityAlertPopup
           prayerLabel={CARD_LABELS[next.key]}
-          entryTime={times[next.key]}
+          entryTime={next.time}
           remainingSecs={remainingSecs}
           onDismiss={() => setAlertDismissedFor(next.key)}
         />
@@ -373,248 +379,140 @@ export default function PrayerDashboard() {
         }
       />
       <div id="kreu" className="relative min-h-screen w-full pb-20">
-
-      <div
-        className="pointer-events-none absolute inset-0 opacity-[0.04]"
-        style={{
-          backgroundImage:
-            "radial-gradient(circle at 1px 1px, white 1px, transparent 0)",
-          backgroundSize: "32px 32px",
-        }}
-      />
-
-      <div className="relative flex h-full w-full flex-col gap-3 p-3 sm:gap-[2vh] sm:p-[2vh]">
-        <h1 className="sr-only">
-          VaktiaKS — Kohët e namazit dhe faljes për Kosovë dhe Shqipëri
-        </h1>
-        {/* HEADER */}
-        <header className="flex flex-col gap-3 rounded-3xl bg-surface/60 backdrop-blur card-glow p-4 sm:flex-row sm:items-center sm:justify-between sm:px-[3vw] sm:py-[2vh]">
-          {/* Clock */}
-          <div className="order-1 flex flex-col items-center sm:order-2">
-            <div className="font-bold tabular-nums leading-none text-foreground text-[14vw] sm:text-[14vh] tracking-tight">
-              {formatClock(now)}
-            </div>
-          </div>
-
-          {/* Location + date */}
-          <div className="order-2 flex flex-col items-center gap-1.5 text-center sm:order-1 sm:items-start sm:text-left">
-            <button
-              onClick={() => setShowSettings(true)}
-              className="flex items-center gap-1.5 rounded-full border border-border bg-surface/60 px-3 py-1.5 text-[11px] sm:text-[1.5vh] uppercase tracking-[0.25em] text-foreground/90 hover:border-primary/40 hover:text-primary transition"
-              aria-label="Ndrysho vendndodhjen"
-            >
-              <MapPin className="size-3 sm:size-[1.6vh]" />
-              <span>
-                {getCityLabel(region, activeCity)}, {region === "Shqiperi" ? "Shqipëri 🇦🇱" : "Kosovë 🇽🇰"}
-              </span>
-            </button>
-            <LocationQuickSwitch
-              region={region}
-              city={city}
-              alCity={alCity}
-              onRegionChange={changeRegion}
-              onCityChange={changeCity}
-              onAlCityChange={changeAlCity}
-              onAutoDetect={autoDetect}
-              detecting={detecting}
-            />
-            <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
-              <span className="rounded-full border border-[#B6FF2E]/25 bg-[#B6FF2E]/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-[#B6FF2E]">
-                {region === "Shqiperi"
-                  ? `Këshilli i ${getCouncilGenitive(region, activeCity)}`
-                  : `Takvimi · ${getCouncilLabel(region, activeCity)}`}
-              </span>
-              <SyncOraretButton compact region={region} city={activeCity} onSync={syncNow} />
-            </div>
-            <div className="text-sm sm:text-[2.4vh] font-medium text-foreground/90 capitalize">
-              {formatGregorian(now)}
-            </div>
-            <div className="text-xs sm:text-[1.8vh] text-muted-foreground" dir="rtl">
-              {formatHijri(now)}
-            </div>
-          </div>
-
-          {/* Countdown OR active prayer alert */}
-          <div className="order-3 flex flex-col items-center gap-1 sm:items-end">
-            {activePrayer ? (
-              <>
-                <div className="text-[11px] sm:text-[1.5vh] uppercase tracking-[0.3em] text-primary/80">
-                  {CARD_LABELS[activePrayer.key]}
-                </div>
-                <div className="rounded-2xl px-4 py-2 sm:px-5 sm:py-3 bg-primary/15 ring-1 ring-primary/40 animate-pulse-glow">
-                  <div className="text-base sm:text-[2.6vh] font-bold text-primary leading-tight text-center sm:text-right">
-                    Tani është koha e namazit!
-                  </div>
-                  <div className="text-xs sm:text-[1.6vh] text-primary/80 text-center sm:text-right">
-                    Faluni 🤲
-                  </div>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="text-[11px] sm:text-[1.5vh] uppercase tracking-[0.3em] text-muted-foreground">
-                  Koha e mbetur
-                </div>
-                <div className="text-sm sm:text-[2.2vh] text-foreground/80">
-                  {CARD_LABELS[next.key]} pas
-                </div>
-                <div
-                  className={[
-                    "text-3xl sm:text-[5vh] font-bold tabular-nums leading-none",
-                    nearingAdhan ? "animate-amber-pulse" : "text-primary",
-                  ].join(" ")}
-                >
-                  {formatCountdown(remainingSecs)}
-                </div>
-              </>
-            )}
-
-          </div>
-        </header>
-
-        {isFriday && (
-          <div className="flex items-center justify-center gap-2 rounded-2xl bg-primary/10 ring-1 ring-primary/30 px-4 py-2 text-center text-xs sm:text-sm text-primary/90 backdrop-blur">
-            <span className="size-2 rounded-full bg-primary animate-pulse" />
-            <span className="font-medium">
-              Sot e Xhuma: Ligjërata (Hytbeja) në {region === "Kosove" ? KOSOVO_FRIDAY.khutbah : "12:45"} · Namazi në {region === "Kosove" ? KOSOVO_FRIDAY.prayer : "13:00"}
-            </span>
-          </div>
-        )}
-
-
-        {/* GRID — 7 cards: mobile 2 cols (last spans 2), desktop 7 cols × 1 row */}
-        <main id="namazet" className="grid flex-1 min-h-0 grid-cols-2 grid-rows-4 gap-3 sm:flex-none sm:h-[46vh] sm:my-auto sm:grid-cols-7 sm:grid-rows-1 sm:gap-[1.5vh]">
-          {CARD_KEYS.map((k, i) => {
-            const isActive = k === next.key;
-            const isLast = i === CARD_KEYS.length - 1;
-            const Icon = PRAYER_ICONS[k];
-            return (
-              <div
-                key={k}
-                  className={[
-                    "relative flex flex-col items-center justify-center gap-2 rounded-3xl p-3 sm:p-[1.5vh] transition-all duration-500",
-                    isLast ? "col-span-2 sm:col-span-1" : "",
-                    isActive
-                      ? "bg-gradient-to-br from-primary/20 via-surface-elevated to-surface card-active"
-                      : "bg-surface/70 card-glow",
-                  ].join(" ")}
-              >
-                {isActive && (
-                  <div className="flex items-center gap-1.5 rounded-full bg-primary/20 px-2.5 py-0.5 text-[8px] sm:text-[1vh] font-semibold uppercase tracking-[0.15em] text-primary whitespace-nowrap">
-                    <span className="size-1.5 animate-pulse rounded-full bg-primary" />
-                    Namazi i Ardhshëm
-                  </div>
-                )}
-                <div className="flex items-center gap-2">
-                  <Icon
-                    className={[
-                      "size-6 sm:size-[3.4vh]",
-                      isActive ? "text-primary" : "text-muted-foreground/70",
-                    ].join(" ")}
-                    strokeWidth={1.5}
-                  />
-                  <div
-                    className={[
-                      "text-[10px] sm:text-[1.8vh] font-medium uppercase tracking-[0.18em] whitespace-nowrap",
-                      isActive ? "text-primary" : "text-muted-foreground",
-                    ].join(" ")}
-                  >
-                    {CARD_LABELS[k]}
-                  </div>
-                </div>
-                <div
-                  className={[
-                    "font-bold tabular-nums leading-none text-[8vw] sm:text-[6.5vh]",
-                    isActive ? "text-foreground" : "text-foreground/85",
-                  ].join(" ")}
-                >
-                  {times[k]}
-                </div>
+        <div
+          className="pointer-events-none absolute inset-0 opacity-[0.04]"
+          style={{
+            backgroundImage: "radial-gradient(circle at 1px 1px, white 1px, transparent 0)",
+            backgroundSize: "32px 32px",
+          }}
+        />
+        <div className="relative flex h-full w-full flex-col gap-3 p-3 sm:gap-[2vh] sm:p-[2vh]">
+          <h1 className="sr-only">VaktiaKS — Kohët e namazit dhe faljes për Kosovë dhe Shqipëri</h1>
+          <header className="flex flex-col gap-3 rounded-3xl bg-surface/60 backdrop-blur card-glow p-4 sm:flex-row sm:items-center sm:justify-between sm:px-[3vw] sm:py-[2vh]">
+            <div className="order-1 flex flex-col items-center sm:order-2">
+              <div className="font-bold tabular-nums leading-none text-foreground text-[14vw] sm:text-[14vh] tracking-tight">
+                {formatClock(now)}
               </div>
-            );
-          })}
-        </main>
-
-        {/* Daylight + progress */}
-        <div className="grid gap-3 rounded-3xl border border-[#00D9A3]/20 bg-[#18282E] p-4 shadow-[0_0_20px_rgba(0,217,165,0.2)] sm:grid-cols-2 sm:items-center sm:p-5">
-          <div>
-            <div className="text-[10px] font-bold uppercase tracking-[0.25em] text-[#9CA3AF]">
-              Gjatësia e Ditës
             </div>
-            <div className="mt-1 text-base font-semibold text-white sm:text-lg">
-              ☀️ Gjatësia e ditës sot: {Math.floor(daylightMins / 60)} orë e {daylightMins % 60} min
-            </div>
-            <div className="mt-1 text-xs text-[#9CA3AF]">
-              Lindja {times.lindja} → Akshami {times.akshami}
-            </div>
-          </div>
-          <div>
-            <div className="flex items-center justify-between text-xs text-[#9CA3AF]">
-              <span>Deri në {CARD_LABELS[next.key]}</span>
-              <span className="font-bold tabular-nums text-[#00D9A3]">
-                {Math.round(progressPct)}%
-              </span>
-            </div>
-            <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[#0B1E24]">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-[#00D9A3] to-[#B6FF2E] transition-[width] duration-1000"
-                style={{ width: `${progressPct}%` }}
+            <div className="order-2 flex flex-col items-center gap-1.5 text-center sm:order-1 sm:items-start sm:text-left">
+              <button
+                onClick={() => setShowSettings(true)}
+                className="flex items-center gap-1.5 rounded-full border border-border bg-surface/60 px-3 py-1.5 text-[11px] sm:text-[1.5vh] uppercase tracking-[0.25em] text-foreground/90 hover:border-primary/40 hover:text-primary transition"
+                aria-label="Ndrysho vendndodhjen"
+              >
+                <MapPin className="size-3 sm:size-[1.6vh]" />
+                <span>{getCityLabel(region, activeCity)}, {region === "Shqiperi" ? "Shqipëri 🇦🇱" : "Kosovë 🇽🇰"}</span>
+              </button>
+              <LocationQuickSwitch
+                region={region}
+                city={city}
+                alCity={alCity}
+                onRegionChange={changeRegion}
+                onCityChange={changeCity}
+                onAlCityChange={changeAlCity}
+                onAutoDetect={autoDetect}
+                detecting={detecting}
               />
+              <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+                <span className="rounded-full border border-[#B6FF2E]/25 bg-[#B6FF2E]/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-[#B6FF2E]">
+                  {region === "Shqiperi" ? `Këshilli i ${getCouncilGenitive(region, activeCity)}` : `Takvimi · ${getCouncilLabel(region, activeCity)}`}
+                </span>
+                <SyncOraretButton compact region={region} city={activeCity} onSync={syncNow} />
+              </div>
+              <div className="text-sm sm:text-[2.4vh] font-medium text-foreground/90 capitalize">{formatGregorian(now)}</div>
+              <div className="text-xs sm:text-[1.8vh] text-muted-foreground" dir="rtl">{formatHijri(now)}</div>
+            </div>
+            <div className="order-3 flex flex-col items-center gap-1 sm:items-end">
+              {activePrayer ? (
+                <>
+                  <div className="text-[11px] sm:text-[1.5vh] uppercase tracking-[0.3em] text-primary/80">{CARD_LABELS[activePrayer.key]}</div>
+                  <div className="rounded-2xl px-4 py-2 sm:px-5 sm:py-3 bg-primary/15 ring-1 ring-primary/40 animate-pulse-glow">
+                    <div className="text-base sm:text-[2.6vh] font-bold text-primary leading-tight text-center sm:text-right">Tani është koha e namazit!</div>
+                    <div className="text-xs sm:text-[1.6vh] text-primary/80 text-center sm:text-right">Faluni 🤲</div>
+                  </div>
+                </>
+              ) : next ? (
+                <>
+                  <div className="text-[11px] sm:text-[1.5vh] uppercase tracking-[0.3em] text-muted-foreground">Koha e mbetur</div>
+                  <div className="text-sm sm:text-[2.2vh] text-foreground/80">{CARD_LABELS[next.key]} pas</div>
+                  <div className={["text-3xl sm:text-[5vh] font-bold tabular-nums leading-none", nearingAdhan ? "animate-amber-pulse" : "text-primary"].join(" ")}>{formatCountdown(remainingSecs)}</div>
+                </>
+              ) : (
+                <div className="max-w-[220px] text-center text-xs text-muted-foreground sm:text-right">
+                  Namazi i radhës nuk u sinkronizua. Oraret e ditës mbeten nga kopja e fundit e BIK-ut.
+                </div>
+              )}
+            </div>
+          </header>
+
+          {isFriday && (
+            <div className="flex items-center justify-center gap-2 rounded-2xl bg-primary/10 ring-1 ring-primary/30 px-4 py-2 text-center text-xs sm:text-sm text-primary/90 backdrop-blur">
+              <span className="size-2 rounded-full bg-primary animate-pulse" />
+              <span className="font-medium">Sot e Xhuma: Ligjërata (Hytbeja) në {region === "Kosove" ? KOSOVO_FRIDAY.khutbah : "12:45"} · Namazi në {region === "Kosove" ? KOSOVO_FRIDAY.prayer : "13:00"}</span>
+            </div>
+          )}
+          {todayBikDay && (todayBikDay.festat || todayBikDay.shenime) && (
+            <div className="rounded-2xl border border-[#B6FF2E]/20 bg-[#B6FF2E]/5 px-4 py-2 text-center text-xs text-[#B6FF2E]">
+              {todayBikDay.festat && <strong className="mr-2">{todayBikDay.festat}</strong>}
+              {todayBikDay.shenime && <span>{todayBikDay.shenime}</span>}
+            </div>
+          )}
+
+          <main id="namazet" className="grid flex-1 min-h-0 grid-cols-2 grid-rows-4 gap-3 sm:flex-none sm:h-[46vh] sm:my-auto sm:grid-cols-7 sm:grid-rows-1 sm:gap-[1.5vh]">
+            {CARD_KEYS.map((k, i) => {
+              const isActive = k === next?.key;
+              const isLast = i === CARD_KEYS.length - 1;
+              const Icon = PRAYER_ICONS[k];
+              return (
+                <div key={k} className={["relative flex flex-col items-center justify-center gap-2 rounded-3xl p-3 sm:p-[1.5vh] transition-all duration-500", isLast ? "col-span-2 sm:col-span-1" : "", isActive ? "bg-gradient-to-br from-primary/20 via-surface-elevated to-surface card-active" : "bg-surface/70 card-glow"].join(" ")}>
+                  {isActive && (
+                    <div className="flex items-center gap-1.5 rounded-full bg-primary/20 px-2.5 py-0.5 text-[8px] sm:text-[1vh] font-semibold uppercase tracking-[0.15em] text-primary whitespace-nowrap">
+                      <span className="size-1.5 animate-pulse rounded-full bg-primary" /> Namazi i Ardhshëm
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <Icon className={["size-6 sm:size-[3.4vh]", isActive ? "text-primary" : "text-muted-foreground/70"].join(" ")} strokeWidth={1.5} />
+                    <div className={["text-[10px] sm:text-[1.8vh] font-medium uppercase tracking-[0.18em] whitespace-nowrap", isActive ? "text-primary" : "text-muted-foreground"].join(" ")}>{CARD_LABELS[k]}</div>
+                  </div>
+                  <div className={["font-bold tabular-nums leading-none text-[8vw] sm:text-[6.5vh]", isActive ? "text-foreground" : "text-foreground/85"].join(" ")}>{times[k]}</div>
+                </div>
+              );
+            })}
+          </main>
+
+          <div className="grid gap-3 rounded-3xl border border-[#00D9A3]/20 bg-[#18282E] p-4 shadow-[0_0_20px_rgba(0,217,165,0.2)] sm:grid-cols-2 sm:items-center sm:p-5">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-[0.25em] text-[#9CA3AF]">Gjatësia e Ditës</div>
+              <div className="mt-1 text-base font-semibold text-white sm:text-lg">☀️ Gjatësia e ditës sot: {Math.floor(daylightMins / 60)} orë e {daylightMins % 60} min</div>
+              <div className="mt-1 text-xs text-[#9CA3AF]">Lindja {times.lindja} → Akshami {times.akshami}</div>
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-xs text-[#9CA3AF]">
+                <span>Deri në {next ? CARD_LABELS[next.key] : "namazin e radhës"}</span>
+                <span className="font-bold tabular-nums text-[#00D9A3]">{Math.round(progressPct)}%</span>
+              </div>
+              <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[#0B1E24]">
+                <div className="h-full rounded-full bg-gradient-to-r from-[#00D9A3] to-[#B6FF2E] transition-[width] duration-1000" style={{ width: `${progressPct}%` }} />
+              </div>
             </div>
           </div>
         </div>
-
+        <a href="#more" className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 text-[10px] sm:text-xs uppercase tracking-[0.3em] text-muted-foreground/70 hover:text-foreground transition">Më shumë<ChevronDown className="size-4 animate-bounce" /></a>
+        <button onClick={() => setShowSettings(true)} aria-label="Cilësimet" className="absolute bottom-3 right-3 rounded-full p-2 text-muted-foreground/60 hover:text-foreground hover:bg-surface transition"><Settings className="size-5" /></button>
       </div>
 
-        {/* Scroll cue */}
-        <a
-          href="#more"
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 text-[10px] sm:text-xs uppercase tracking-[0.3em] text-muted-foreground/70 hover:text-foreground transition"
-        >
-          Më shumë
-          <ChevronDown className="size-4 animate-bounce" />
-        </a>
-
-        <button
-          onClick={() => setShowSettings(true)}
-          aria-label="Cilësimet"
-          className="absolute bottom-3 right-3 rounded-full p-2 text-muted-foreground/60 hover:text-foreground hover:bg-surface transition"
-        >
-          <Settings className="size-5" />
-        </button>
-      </div>
-
-      {/* SCROLLABLE EXTRA SECTION */}
-      <ExtraSection now={now} region={region} city={activeCity} dataVersion={dataVersion} offsets={effectiveOffsets} globalOffset={globalOffset} onGlobalOffsetChange={updateGlobalOffset} />
-
+      <ExtraSection now={now} region={region} city={activeCity} />
       {showSettings && (
         <SettingsModal
-          offsets={offsets}
+          snapshot={snapshot}
           region={region}
           city={city}
           alCity={alCity}
-          remoteMeta={remoteMeta}
           onClose={() => setShowSettings(false)}
-          onChange={(o) => {
-            setOffsets(o);
-            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(o)); } catch {}
-          }}
-          onRegionChange={(r) => {
-            changeRegion(r);
-            try { localStorage.setItem(REGION_KEY, r); } catch {}
-          }}
-          onCityChange={(c) => {
-            changeCity(c);
-            try { localStorage.setItem(CITY_KEY, c); } catch {}
-          }}
-          onAlCityChange={(c) => {
-            changeAlCity(c);
-            try { localStorage.setItem(AL_CITY_KEY, c); } catch {}
-          }}
-          onUpdated={(meta) => {
-            setRemoteMeta(meta);
-            setDataVersion((v) => v + 1);
-          }}
+          onRegionChange={changeRegion}
+          onCityChange={changeCity}
+          onAlCityChange={changeAlCity}
+          onSync={syncNow}
         />
       )}
       <SiteFooter />

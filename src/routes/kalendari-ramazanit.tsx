@@ -8,6 +8,7 @@ import { RamadanCountdownCard, RAMADAN_LABEL } from "@/components/RamadanCountdo
 import {
   BIK_TIMEZONE,
   bikDateTimeToDate,
+  getBikCalendar,
   getBikDateKey,
   getBikRamadanCalendar,
   useBikSnapshot,
@@ -68,7 +69,7 @@ function formatRamadanDate(date: string) {
 function RamadanPage() {
   const snapshot = useBikSnapshot();
   const ramadan = getBikRamadanCalendar(snapshot);
-  const year = ramadan[0]?.date.slice(0, 4) ?? snapshot.holidays[0]?.year?.toString() ?? "BIK";
+  const year = ramadan[0]?.date.slice(0, 4) ?? getBikCalendar(snapshot).year?.toString() ?? "BIK";
   const today = getBikDateKey(new Date());
 
   return (

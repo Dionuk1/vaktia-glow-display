@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   BIK_TIMEZONE,
   bikDateTimeToDate,
+  getBikCalendar,
   getBikDateKey,
   useBikSnapshot,
   type BikCalendarDay,
@@ -52,8 +53,9 @@ export function HolidayCountdownBadges() {
 
   if (!now) return null;
   const today = getBikDateKey(now);
-  const futureHolidays = snapshot.holidays.filter((holiday) => holiday.date >= today);
-  const upcoming = (snapshot.upcoming.length ? snapshot.upcoming : futureHolidays)
+  const calendar = getBikCalendar(snapshot);
+  const futureHolidays = calendar.holidays.filter((holiday) => holiday.date >= today);
+  const upcoming = (calendar.upcoming.length ? calendar.upcoming : futureHolidays)
     .filter((holiday) => holiday.date >= today)
     .slice(0, 3);
   if (!upcoming.length) return null;
@@ -85,7 +87,8 @@ export default function IslamicHolidays() {
     return () => clearInterval(id);
   }, []);
 
-  const year = snapshot.holidays[0]?.year;
+  const calendar = getBikCalendar(snapshot);
+  const year = calendar.year;
 
   return (
     <div className="space-y-3 p-5 sm:p-7">
@@ -94,7 +97,7 @@ export default function IslamicHolidays() {
         {year ? ` · ${year}` : ""}.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
-        {snapshot.holidays.map((holiday) => {
+        {calendar.holidays.map((holiday) => {
           const left = now ? daysLeft(holiday, now) : null;
           const passed = left !== null && left < 0;
           const name = holidayName(holiday);

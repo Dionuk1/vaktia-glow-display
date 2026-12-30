@@ -3,6 +3,7 @@ import { CalendarDays, Moon } from "lucide-react";
 import {
   BIK_TIMEZONE,
   bikDateTimeToDate,
+  getBikCalendar,
   getBikDateKey,
   getBikRamadanCalendar,
   useBikSnapshot,
@@ -77,14 +78,15 @@ export function RamadanCountdownCard() {
   const now = useNow();
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const today = now ? getBikDateKey(now) : "";
-  const upcoming = snapshot.holidays.filter((holiday) => holiday.date >= today);
+  const holidays = getBikCalendar(snapshot).holidays;
+  const upcoming = holidays.filter((holiday) => holiday.date >= today);
   const ramadan = getBikRamadanCalendar(snapshot);
   const ramadanStart = ramadan[0];
   const selected =
-    snapshot.holidays.find((holiday) => holiday.date === selectedDate) ??
+    holidays.find((holiday) => holiday.date === selectedDate) ??
     upcoming[0] ??
-    snapshot.holidays.find((holiday) => holiday.date === ramadanStart?.date) ??
-    snapshot.holidays[0];
+    holidays.find((holiday) => holiday.date === ramadanStart?.date) ??
+    holidays[0];
 
   if (!selected) {
     return (
@@ -116,7 +118,7 @@ export function RamadanCountdownCard() {
         </div>
       </div>
       <div className="mb-4 flex flex-wrap gap-2">
-        {snapshot.holidays.map((holiday) => (
+        {holidays.map((holiday) => (
           <button
             key={`${holiday.date}-${holidayName(holiday)}`}
             onClick={() => setSelectedDate(holiday.date)}

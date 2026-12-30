@@ -6,7 +6,8 @@ import {
   getBikDayByMonthDay,
   type BikRecurringDay,
 } from "./bik-api";
-export { KOSOVO_FRIDAY } from "./kosovo-season";
+/** Fixed Friday times for every Kosovo city. */
+export const KOSOVO_FRIDAY = { khutbah: "11:40", prayer: "12:00" } as const;
 
 export type DayTimes = {
   imsaku: string;

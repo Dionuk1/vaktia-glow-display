@@ -249,16 +249,16 @@ export default function PrayerDashboard() {
   }, [times, nowMin]);
 
   const next = useMemo(() => {
-    if (region === "Kosove") {
-      if (!bikNext) return null;
+    // Kosovo: BIK's own next-prayer answer while it is still ahead of the clock.
+    if (region === "Kosove" && bikNext) {
       const key = bikPrayerKey(bikNext.prayer);
-      if (!key) return null;
       const parsed = Date.parse(bikNext.starts_at);
       const at = Number.isFinite(parsed)
         ? new Date(parsed)
         : bikDateTimeToDate(bikNext.date, bikNext.time);
-      return { key, time: bikNext.time, at };
+      if (key && at > now) return { key, time: bikNext.time, at };
     }
+    // Offline or between refreshes: the next entry of the saved official rows, unchanged.
 
     for (const key of CARD_KEYS) {
       const at = bikDateTimeToDate(bikDateKey, times[key]);
@@ -539,12 +539,12 @@ const MONTH_NAMES_SQ = [
   "Korrik","Gusht","Shtator","Tetor","Nëntor","Dhjetor",
 ];
 
-function ExtraSection({
-  now, region, city, dataVersion, offsets, globalOffset, onGlobalOffsetChange,
-}: { now: Date; region: RegionKey; city: AnyCityKey; dataVersion: number; offsets: Offsets; globalOffset: number; onGlobalOffsetChange: (n: number) => void }) {
-  const month = now.getMonth();
-  const year = now.getFullYear();
-  const today = now.getDate();
+function ExtraSection({ now, region, city }: { now: Date; region: RegionKey; city: AnyCityKey }) {
+  const snapshot = useBikSnapshot();
+  const todayParts = getBikDateParts(now);
+  const month = todayParts.month - 1;
+  const year = todayParts.year;
+  const today = todayParts.day;
   const isAlbania = region === "Shqiperi";
   const [featureModal, setFeatureModal] = useState<Parameters<typeof FeatureModalHost>[0]["open"]>(null);
   const [qiblaOpen, setQiblaOpen] = useState(false);
@@ -553,12 +553,15 @@ function ExtraSection({
 
   useEffect(() => onOpenModule((id) => id === "qibla" && setQiblaOpen(true)), []);
 
+  // Official rows are shown exactly as stored; the date is read in Europe/Tirane.
   const rows = useMemo(
     () => getMonthTimesForLocation(year, month, region, city).map((r) => ({
       date: r.date,
-      times: isAlbania ? r.times : applyOffsets(r.times, offsets),
+      day: getBikDateParts(r.date).day,
+      weekday: r.date.toLocaleDateString("sq-AL", { timeZone: BIK_TIMEZONE, weekday: "short" }),
+      times: r.times,
     })),
-    [year, month, region, city, dataVersion, offsets, isAlbania]
+    [year, month, region, city, snapshot]
   );
 
   return (
@@ -663,7 +666,7 @@ function ExtraSection({
             </thead>
             <tbody>
               {rows.map((r) => {
-                const isToday = r.date.getDate() === today;
+                const isToday = r.day === today;
                 return (
                   <tr
                     key={r.date.toISOString()}
@@ -673,9 +676,9 @@ function ExtraSection({
                     ].join(" ")}
                   >
                     <td className="px-3 py-2.5 whitespace-nowrap">
-                      {String(r.date.getDate()).padStart(2, "0")}.{String(month + 1).padStart(2, "0")}
+                      {String(r.day).padStart(2, "0")}.{String(month + 1).padStart(2, "0")}
                       <span className="ml-2 text-xs text-muted-foreground capitalize">
-                        {r.date.toLocaleDateString("sq-AL", { weekday: "short" })}
+                        {r.weekday}
                       </span>
                     </td>
                     {CARD_KEYS.map((k) => (
@@ -692,35 +695,6 @@ function ExtraSection({
         )}
       </div>
 
-      {/* Global offset widget — Kosovë only (Shqipëri ka tabela të plota për qytet) */}
-      {!isAlbania && (
-        <div className="flex flex-col items-center gap-2 pt-2">
-          <div className="text-[10px] uppercase tracking-[0.3em] text-muted-foreground/70">
-            Ndryshimi i takvimit
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-1.5">
-            {[-2, -1, 0, 1, 2, 3].map((n) => {
-              const active = globalOffset === n;
-              const label = n === 0 ? "Prishtinë (0)" : `${n > 0 ? "+" : ""}${n} min`;
-              return (
-                <button
-                  key={n}
-                  onClick={() => onGlobalOffsetChange(n)}
-                  className={[
-                    "rounded-full px-3 py-1 text-xs font-medium transition border",
-                    active
-                      ? "bg-primary/20 text-primary border-primary/40"
-                      : "bg-surface/40 text-muted-foreground border-border hover:text-foreground hover:bg-surface",
-                  ].join(" ")}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       <p className="text-center text-xs text-muted-foreground pb-2">
         {isAlbania
           ? "Të dhënat zyrtare nga Komuniteti Mysliman i Shqipërisë (KMSH)."
@@ -733,44 +707,34 @@ function ExtraSection({
 }
 
 function SettingsModal({
-  offsets,
+  snapshot,
   region,
   city,
   alCity,
-  remoteMeta,
   onClose,
-  onChange,
   onRegionChange,
   onCityChange,
   onAlCityChange,
-  onUpdated,
+  onSync,
 }: {
-  offsets: Offsets;
+  snapshot: BikSnapshot;
   region: RegionKey;
   city: CityKey;
   alCity: AlbaniaCityKey;
-  remoteMeta: RemoteMeta | null;
   onClose: () => void;
-  onChange: (o: Offsets) => void;
   onRegionChange: (r: RegionKey) => void;
   onCityChange: (c: CityKey) => void;
   onAlCityChange: (c: AlbaniaCityKey) => void;
-  onUpdated: (meta: RemoteMeta) => void;
+  onSync: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<"idle" | "loading" | "ok" | "err">("idle");
   const [errMsg, setErrMsg] = useState<string>("");
-
-  const adjust = (k: keyof Offsets, delta: number) => {
-    const next = { ...offsets, [k]: Math.max(-30, Math.min(30, offsets[k] + delta)) };
-    onChange(next);
-  };
 
   const handleUpdate = async () => {
     setStatus("loading");
     setErrMsg("");
     try {
-      const meta = await fetchLatestFromBIK();
-      onUpdated(meta);
+      await onSync();
       setStatus("ok");
       setTimeout(() => setStatus("idle"), 2500);
     } catch (e) {
@@ -779,11 +743,13 @@ function SettingsModal({
     }
   };
 
-  const lastUpdated = remoteMeta
-    ? new Date(remoteMeta.updatedAt).toLocaleString("sq-AL", {
-        day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
-      })
-    : null;
+  const formatStamp = (value: string) =>
+    new Date(value).toLocaleString("sq-AL", {
+      timeZone: BIK_TIMEZONE,
+      day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
+    });
+  const lastSynced = snapshot.syncedAt ? formatStamp(snapshot.syncedAt) : null;
+  const bikUpdated = formatStamp(snapshot.meta.last_updated);
 
   const regionOptions: { key: RegionKey; label: string }[] = [
     { key: "Kosove", label: "Kosovë 🇽🇰" },
@@ -817,9 +783,12 @@ function SettingsModal({
                   Të dhënat BIK
                 </div>
                 <div className="text-sm font-medium mt-1">
-                  {lastUpdated
-                    ? `Përditësuar: ${lastUpdated}${remoteMeta?.year ? ` (Takvimi ${remoteMeta.year})` : ""}`
-                    : "Po përdoren të dhënat e ndërtuara në app"}
+                  {lastSynced
+                    ? `Sinkronizuar me BIK: ${lastSynced}`
+                    : "Po përdoret kopja zyrtare e BIK-ut e ruajtur në app"}
+                </div>
+                <div className="text-xs text-muted-foreground mt-1">
+                  Takvimi i BIK-ut i përditësuar më {bikUpdated} · versioni {snapshot.meta.data_version.slice(0, 8)}
                 </div>
               </div>
               <button
@@ -900,41 +869,9 @@ function SettingsModal({
           )}
           <p className="text-xs text-muted-foreground mt-2">
             {region === "Kosove"
-              ? "Të dhënat zyrtare nga BIK, me korrigjim minutash sipas qytetit."
+              ? "Të dhënat zyrtare nga Takvimi i BIK-ut, pa asnjë korrigjim minutash."
               : "Të dhënat zyrtare nga KMSH për qytetin e zgjedhur."}
           </p>
-        </div>
-
-
-        <p className="text-sm text-muted-foreground mb-3">
-          Rregullimi manual i kohëve (±30 min):
-        </p>
-        <div className="space-y-2">
-          {CARD_KEYS.map((k) => (
-            <div
-              key={k}
-              className="flex items-center justify-between rounded-xl bg-surface px-4 py-3"
-            >
-              <span className="font-medium">{CARD_LABELS[k]}</span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => adjust(k, -1)}
-                  className="size-9 rounded-lg bg-background hover:bg-muted text-lg font-bold"
-                >
-                  −
-                </button>
-                <span className="w-16 text-center tabular-nums font-semibold">
-                  {offsets[k] > 0 ? `+${offsets[k]}` : offsets[k]} min
-                </span>
-                <button
-                  onClick={() => adjust(k, +1)}
-                  className="size-9 rounded-lg bg-background hover:bg-muted text-lg font-bold"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-          ))}
         </div>
       </div>
     </div>

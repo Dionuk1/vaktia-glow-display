@@ -368,14 +368,72 @@ export type BikRamadanDay = {
   day: BikRecurringDay;
 };
 
-/** Builds only the date range identified by BIK's own Ramazan and Fiter Bajrami entries. */
+function plainName(value: string | null | undefined): string {
+  return (value ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+export type BikCalendar = {
+  year: number | null;
+  holidays: BikCalendarDay[];
+  upcoming: BikCalendarDay[];
+  notes: BikCalendarDay[];
+};
+
+const calendarCache = new WeakMap<BikSnapshot, BikCalendar>();
+
+/**
+ * BIK publishes one year-independent Takvim, and the year stamped on its holiday and note
+ * rows can lag behind the timetable it belongs to. The Takvim's own "e Xhuma" notes name
+ * the year: the one in which those days are Fridays. Month, day and names stay untouched.
+ */
+export function getBikCalendar(snapshot = getBikSnapshot()): BikCalendar {
+  const cached = calendarCache.get(snapshot);
+  if (cached) return cached;
+  const labelled = snapshot.holidays[0]?.year ?? snapshot.notes[0]?.year ?? null;
+  let year = labelled;
+  if (labelled !== null) {
+    const fridays = snapshot.annual.filter(
+      (day) => plainName(day.shenime).includes("xhuma") && !(day.month === 2 && day.day === 29),
+    );
+    if (fridays.length >= 20) {
+      const match = [labelled, labelled + 1, labelled - 1].find((candidate) =>
+        fridays.every(
+          (day) => new Date(Date.UTC(candidate, day.month - 1, day.day)).getUTCDay() === 5,
+        ),
+      );
+      if (match !== undefined) year = match;
+    }
+  }
+  const stamp = (days: BikCalendarDay[]): BikCalendarDay[] => {
+    if (year === null || year === labelled) return days;
+    const target = year;
+    return days.flatMap((day) => {
+      if (day.year !== labelled) return [day];
+      const real = new Date(Date.UTC(target, day.month - 1, day.day));
+      if (real.getUTCMonth() !== day.month - 1) return [];
+      return [{ ...day, year: target, date: real.toISOString().slice(0, 10) }];
+    });
+  };
+  const calendar: BikCalendar = {
+    year,
+    holidays: stamp(snapshot.holidays),
+    upcoming: stamp(snapshot.upcoming),
+    notes: stamp(snapshot.notes),
+  };
+  calendarCache.set(snapshot, calendar);
+  return calendar;
+}
+
+/** Builds only the date range identified by BIK's own Ramazan and Fitër Bajrami entries. */
 export function getBikRamadanCalendar(snapshot = getBikSnapshot()): BikRamadanDay[] {
-  const start = snapshot.holidays.find((item) =>
-    item.festat?.toLocaleLowerCase("sq").includes("dita i ramazan"),
-  );
-  const end = snapshot.holidays.find((item) => {
-    const name = item.festat?.toLocaleLowerCase("sq") ?? "";
-    return name.includes("fiter bajrami") && !name.includes("nata");
+  const holidays = getBikCalendar(snapshot).holidays;
+  const start = holidays.find((item) => {
+    const name = plainName(item.festat);
+    return name.includes("ramazan") && !name.includes("nata") && !name.includes("bajram");
+  });
+  const end = holidays.find((item) => {
+    const name = plainName(item.festat);
+    return name.includes("fiter bajram") && !name.includes("nata");
   });
   if (!start || !end) return [];
   const startMs = Date.parse(`${start.date}T00:00:00Z`);
